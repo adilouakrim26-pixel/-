@@ -588,6 +588,21 @@ function MonCahierApp() {
           return;
         }
 
+        if (cur.activeTab === 'qcm' && cur.selectedLessonId) {
+          setSelectedLessonId('');
+          setPreferredQcmId('');
+          window.history.pushState({ mcGuard: true }, '');
+          return;
+        }
+
+        if (cur.activeTab === 'qcm' && cur.selectedModuleId) {
+          setSelectedModuleId('');
+          setSelectedLessonId('');
+          setPreferredQcmId('');
+          window.history.pushState({ mcGuard: true }, '');
+          return;
+        }
+
         if (cur.activeTab !== 'modules' || cur.selectedModuleId) {
           setActiveTab('modules');
           setSelectedModuleId('');
@@ -633,6 +648,13 @@ function MonCahierApp() {
     if (targetQcm && targetLesson) {
       restoredQcmRoomRef.current = activeRoomId;
       if (saved.wasOnQcmTab && saved.answeredCount > 0) {
+        const matchedMod = modules.find(
+          (m) =>
+            (targetLesson.moduleId && m.id === targetLesson.moduleId) ||
+            (!targetLesson.moduleId &&
+              m.name.trim().toLowerCase() === (targetLesson.subject || '').trim().toLowerCase())
+        );
+        setSelectedModuleId(matchedMod?.id || '__other__');
         setSelectedLessonId(targetLesson.id);
         setPreferredQcmId(targetQcm.id);
         setActiveTab('qcm');
@@ -818,11 +840,11 @@ function MonCahierApp() {
         null
       : null;
 
-  const activeLesson =
-    moduleLessons.find((l) => l.id === selectedLessonId) ||
-    lessons.find((l) => l.id === selectedLessonId) ||
-    moduleLessons[0] ||
-    null;
+  const activeLesson = selectedLessonId
+    ? moduleLessons.find((l) => l.id === selectedLessonId) ||
+      lessons.find((l) => l.id === selectedLessonId) ||
+      null
+    : null;
 
   const ensureHistoryGuard = () => {
     if (exitTimerRef.current) {
@@ -1127,9 +1149,10 @@ function MonCahierApp() {
     if (tabId === 'polycop') {
       setPolycopModuleId('all');
     }
-    if (tabId === 'qcm' && !selectedLessonId && activeQcmResume) {
-      setSelectedLessonId(activeQcmResume.lessonId);
-      setPreferredQcmId(activeQcmResume.qcmId);
+    if (tabId === 'qcm') {
+      setSelectedModuleId('');
+      setSelectedLessonId('');
+      setPreferredQcmId('');
     }
     setActiveQcmTabState(room.id, user.uid, tabId === 'qcm');
     setLessonViewMode('cahier');
@@ -1471,7 +1494,7 @@ function MonCahierApp() {
                               type="button"
                               role="tab"
                               aria-selected={false}
-                              onClick={() => handleSwitchTab('qcm')}
+                              onClick={() => handleOpenQcmForLesson(activeModule.id, openedLesson.id)}
                               className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg text-slate-600 dark:text-slate-400 hover:text-rose-700 dark:hover:text-rose-400 active:scale-[0.97] transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer"
                             >
                               <ListChecks className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -1488,14 +1511,14 @@ function MonCahierApp() {
                             onUpdateCahierData={(updated) => handleUpdateCahierData(openedLesson, updated)}
                             onOpenMindMap={() => handleSwitchLessonViewMode('mindmap')}
                             onOpenPodcast={() => handleSwitchLessonViewMode('podcast')}
-                            onOpenQcm={() => handleSwitchTab('qcm')}
+                            onOpenQcm={() => handleOpenQcmForLesson(activeModule.id, openedLesson.id)}
                           />
                         ) : lessonViewMode === 'mindmap' ? (
                           <MindMapView
                             lesson={openedLesson}
                             onSaveMindMap={(mm) => handleSaveMindMap(openedLesson, mm)}
                             onBackToCahier={() => handleSwitchLessonViewMode('cahier')}
-                            onOpenQcm={() => handleSwitchTab('qcm')}
+                            onOpenQcm={() => handleOpenQcmForLesson(activeModule.id, openedLesson.id)}
                           />
                         ) : (
                           <PodcastView
@@ -1503,7 +1526,7 @@ function MonCahierApp() {
                             lesson={openedLesson}
                             onSavePodcast={(pod) => handleSavePodcast(openedLesson, pod)}
                             onBackToCahier={() => handleSwitchLessonViewMode('cahier')}
-                            onOpenQcm={() => handleSwitchTab('qcm')}
+                            onOpenQcm={() => handleOpenQcmForLesson(activeModule.id, openedLesson.id)}
                           />
                         )}
                       </div>
@@ -1805,6 +1828,13 @@ function MonCahierApp() {
                 user={user}
                 modules={modules}
                 lessons={lessons}
+                selectedModuleId={selectedModuleId}
+                onSelectModule={(modId) => {
+                  setSelectedModuleId(modId);
+                  setSelectedLessonId('');
+                  setPreferredQcmId('');
+                  ensureHistoryGuard();
+                }}
                 activeLesson={activeLesson}
                 onSelectLesson={(lessonId) => {
                   setSelectedLessonId(lessonId);
@@ -1813,6 +1843,8 @@ function MonCahierApp() {
                 qcms={qcms}
                 preferredQcmId={preferredQcmId}
                 onResumeStateChange={() => setResumeTick((t) => t + 1)}
+                inProgressQcm={activeQcmResume}
+                onResumeInProgressQcm={handleResumeInProgressQcm}
               />
             )}
 

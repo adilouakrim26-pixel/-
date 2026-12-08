@@ -18,6 +18,12 @@ import {
   Pause,
   Target,
   Layers,
+  ArrowLeft,
+  ArrowRight,
+  ChevronRight,
+  BookOpen,
+  Search,
+  X,
 } from 'lucide-react';
 import {
   collection,
@@ -54,8 +60,11 @@ import {
   saveCachedQcmAttempts,
   saveLocalQcmDraft,
   setSelectedQcmForLesson,
+  type ActiveQcmResumeInfo,
 } from '../lib/offlineCache';
 import { sortLessonsGroupedSmart } from '../lib/lessonSort';
+import { getModuleCover, splitModuleTitle } from '../constants/moduleCovers';
+import { ModuleCoverBackdrop } from './ModuleCoverBackdrop';
 import type {
   CahierData,
   CahierSection,
@@ -73,11 +82,15 @@ interface QcmWorkspaceProps {
   user: User;
   modules?: ModuleItem[];
   lessons: LessonDocument[];
+  selectedModuleId?: string;
+  onSelectModule?: (moduleId: string) => void;
   activeLesson: LessonDocument | null;
   onSelectLesson: (lessonId: string) => void;
   qcms: QcmDocument[];
   preferredQcmId?: string;
   onResumeStateChange?: () => void;
+  inProgressQcm?: ActiveQcmResumeInfo | null;
+  onResumeInProgressQcm?: (info: ActiveQcmResumeInfo) => void;
 }
 
 const FORMAT_LABELS: Record<QcmFormat, string> = {
@@ -194,17 +207,54 @@ function buildModuleCompositeCahier(
   };
 }
 
+function normalizeQcmSearch(raw: string): string {
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+function lessonBelongsToModule(lesson: LessonDocument, mod: ModuleItem): boolean {
+  return (
+    lesson.moduleId === mod.id ||
+    (!lesson.moduleId &&
+      (lesson.subject || '').trim().toLowerCase() === mod.name.trim().toLowerCase())
+  );
+}
+
+function qcmBelongsToModule(
+  qcm: QcmDocument,
+  mod: ModuleItem,
+  modLessons: LessonDocument[]
+): boolean {
+  const modNameLower = mod.name.trim().toLowerCase();
+  if (qcm.lessonTitle.startsWith('Module : ')) {
+    return (
+      modLessons.some((l) => l.id === qcm.lessonId) ||
+      qcm.lessonTitle.slice(9).trim().toLowerCase() === modNameLower
+    );
+  }
+  return modLessons.some((l) => l.id === qcm.lessonId);
+}
+
 export const QcmWorkspace: React.FC<QcmWorkspaceProps> = ({
   roomId,
   user,
   modules = [],
   lessons,
+  selectedModuleId = '',
+  onSelectModule,
   activeLesson,
   onSelectLesson,
   qcms,
   preferredQcmId,
   onResumeStateChange,
+  inProgressQcm,
+  onResumeInProgressQcm,
 }) => {
+  const [qcmSearch, setQcmSearch] = useState<string>('');
   const [count, setCount] = useState<number>(10);
   const [countInput, setCountInput] = useState<string>('10');
   const orderedLessons = useMemo(() => sortLessonsGroupedSmart(lessons), [lessons]);
@@ -337,11 +387,15 @@ export const QcmWorkspace: React.FC<QcmWorkspaceProps> = ({
     }
   }, [activeModuleLessons.length, quizScope]);
 
+  const freshAllQcms = useMemo(
+    () => qcms.filter((q) => !isQcmExpired(q, nowTick)),
+    [qcms, nowTick]
+  );
+
   const lessonQcms = useMemo(() => {
-    const freshQcms = qcms.filter((q) => !isQcmExpired(q, nowTick));
-    if (!activeLesson) return freshQcms;
+    if (!activeLesson) return freshAllQcms;
     const modNameLower = activeModuleName.trim().toLowerCase();
-    return freshQcms.filter((q) => {
+    return freshAllQcms.filter((q) => {
       if (q.lessonId === activeLesson.id) return true;
       if (q.lessonTitle.startsWith('Module : ')) {
         if (activeModuleLessonIds.has(q.lessonId)) return true;
@@ -349,12 +403,18 @@ export const QcmWorkspace: React.FC<QcmWorkspaceProps> = ({
       }
       return false;
     });
-  }, [activeLesson, qcms, activeModuleLessonIds, activeModuleName, nowTick]);
+  }, [activeLesson, freshAllQcms, activeModuleLessonIds, activeModuleName]);
 
   const [showGenerator, setShowGenerator] = useState<boolean>(() => lessonQcms.length === 0);
   const lastLessonForCollapseRef = useRef<string>(activeLesson?.id || '');
   const prevLessonQcmCountRef = useRef<number>(lessonQcms.length);
   const userOpenedGeneratorRef = useRef<boolean>(false);
+  const pendingSelectIntentRef = useRef<{
+    lessonId: string;
+    qcmId?: string;
+    openGenerator?: boolean;
+    scope?: 'lesson' | 'module';
+  } | null>(null);
 
   useEffect(() => {
     const currentId = activeLesson?.id || '';
@@ -362,6 +422,24 @@ export const QcmWorkspace: React.FC<QcmWorkspaceProps> = ({
     if (currentId !== lastLessonForCollapseRef.current) {
       lastLessonForCollapseRef.current = currentId;
       prevLessonQcmCountRef.current = countNow;
+
+      const intent = pendingSelectIntentRef.current;
+      if (intent && intent.lessonId === currentId) {
+        pendingSelectIntentRef.current = null;
+        if (intent.scope) {
+          setQuizScope(intent.scope);
+        }
+        if (intent.qcmId) {
+          setSelectedQcmId(intent.qcmId);
+        }
+        const openGen = Boolean(intent.openGenerator);
+        userOpenedGeneratorRef.current = openGen;
+        if (!generating) {
+          setShowGenerator(openGen);
+        }
+        return;
+      }
+
       userOpenedGeneratorRef.current = false;
       if (!generating) {
         setShowGenerator(countNow === 0);
@@ -419,6 +497,37 @@ export const QcmWorkspace: React.FC<QcmWorkspaceProps> = ({
     if (activeLesson) {
       setSelectedQcmForLesson(roomId, user.uid, activeLesson.id, qcmId);
     }
+  };
+
+  const openSpecificQcmFromBrowser = (targetModuleId: string, lessonId: string, qcmId: string) => {
+    pendingSelectIntentRef.current = { lessonId, qcmId, openGenerator: false };
+    setSelectedQcmForLesson(roomId, user.uid, lessonId, qcmId);
+    setSelectedQcmId(qcmId);
+    userOpenedGeneratorRef.current = false;
+    setShowGenerator(false);
+    setQcmSearch('');
+    if (onSelectModule && targetModuleId && targetModuleId !== selectedModuleId) {
+      onSelectModule(targetModuleId);
+    }
+    onSelectLesson(lessonId);
+  };
+
+  const openCreateQcmFromBrowser = (
+    targetModuleId: string,
+    lessonId: string,
+    scope: 'lesson' | 'module' = 'lesson'
+  ) => {
+    pendingSelectIntentRef.current = { lessonId, openGenerator: true, scope };
+    setQuizScope(scope);
+    userOpenedGeneratorRef.current = true;
+    setShowGenerator(true);
+    setGenError(null);
+    setGenNeedsReload(false);
+    setQcmSearch('');
+    if (onSelectModule && targetModuleId && targetModuleId !== selectedModuleId) {
+      onSelectModule(targetModuleId);
+    }
+    onSelectLesson(lessonId);
   };
 
   const activeQcm =
@@ -1289,10 +1398,648 @@ export const QcmWorkspace: React.FC<QcmWorkspaceProps> = ({
     });
   };
 
+  const getQcmLocalStatus = (qcm: QcmDocument): {
+    label: string;
+    tone: 'done' | 'progress' | 'ready';
+  } => {
+    const cached = getCachedQcmAttempts(roomId, qcm.id);
+    const cachedMine = cached.find((a) => a.userId === user.uid);
+    if (cachedMine?.submitted) {
+      const total = qcm.questions.length || qcm.count || 1;
+      return {
+        label: `Terminé · ${formatScoreOn20(cachedMine.score, total)}/20`,
+        tone: 'done',
+      };
+    }
+    const draft = getLocalQcmDraft(roomId, user.uid, qcm.id);
+    const draftCount = countNonEmptyAnswers(draft?.answers);
+    if (draftCount > 0) {
+      return {
+        label: `En cours · ${draftCount}/${qcm.count}`,
+        tone: 'progress',
+      };
+    }
+    return {
+      label: 'Ouvrir',
+      tone: 'ready',
+    };
+  };
+
   if (!activeLesson) {
+    const orphanLessons = orderedLessons.filter(
+      (l) => !modules.some((m) => lessonBelongsToModule(l, m))
+    );
+    const selectedBrowsingModule: ModuleItem | null =
+      modules.find((m) => m.id === selectedModuleId) ||
+      (selectedModuleId === '__other__'
+        ? {
+            id: '__other__',
+            name: 'Autres cours',
+            color: 'slate',
+            order: 9999,
+            createdBy: user.uid,
+          }
+        : null);
+
+    // VIEW 2: Inside a selected Module -> clearly shows Module-wide QCMs + every Lesson & its QCMs
+    if (selectedBrowsingModule) {
+      const browsingLessons =
+        selectedBrowsingModule.id === '__other__'
+          ? orphanLessons
+          : orderedLessons.filter((l) => lessonBelongsToModule(l, selectedBrowsingModule));
+
+      const browsingAllQcms =
+        selectedBrowsingModule.id === '__other__'
+          ? freshAllQcms.filter((q) => orphanLessons.some((l) => l.id === q.lessonId))
+          : freshAllQcms.filter((q) =>
+              qcmBelongsToModule(q, selectedBrowsingModule, browsingLessons)
+            );
+
+      const moduleWideQcms = browsingAllQcms.filter((q) => q.lessonTitle.startsWith('Module : '));
+      const browsingCover = getModuleCover(
+        selectedBrowsingModule.name,
+        selectedBrowsingModule.color,
+        selectedBrowsingModule.id
+      );
+      const { kicker: modKicker, title: modTitle } = splitModuleTitle(selectedBrowsingModule.name);
+
+      return (
+        <div className="space-y-5 animate-settle">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <button
+              type="button"
+              onClick={() => onSelectModule?.('')}
+              className="group min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-[#121722] border border-stone-200/90 dark:border-white/[0.1] hover:bg-stone-50 dark:hover:bg-white/[0.08] active:scale-[0.97] rounded-xl transition-all cursor-pointer"
+            >
+              <ArrowLeft
+                className="w-3.5 h-3.5 transition-transform duration-200 group-hover:-translate-x-0.5"
+                strokeWidth={1.9}
+              />
+              <span>Tous les modules</span>
+            </button>
+
+            {browsingLessons.length >= 2 && (
+              <button
+                type="button"
+                onClick={() =>
+                  openCreateQcmFromBrowser(selectedBrowsingModule.id, browsingLessons[0].id, 'module')
+                }
+                className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-rose-700 hover:bg-rose-800 active:scale-[0.97] rounded-xl transition-all whitespace-nowrap cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Examen tout le module</span>
+              </button>
+            )}
+          </div>
+
+          <section
+            className={`relative rounded-2xl overflow-hidden ${browsingCover.gradient} px-5 py-5 sm:px-6 sm:py-6 shadow-[0_8px_24px_-12px_rgba(15,23,42,0.3)]`}
+          >
+            <ModuleCoverBackdrop cover={browsingCover} alt={modTitle} />
+            <div className="relative z-10 max-w-2xl space-y-1.5">
+              {modKicker && (
+                <div className="text-[11px] font-semibold tracking-wider uppercase text-white/70">
+                  {modKicker} · QCM
+                </div>
+              )}
+              <h1 className="text-xl sm:text-2xl font-bold text-white font-display tracking-tight [text-wrap:balance]">
+                {modTitle}
+              </h1>
+              <p className="text-xs sm:text-sm text-white/80 tabular-nums">
+                {browsingLessons.length} cours · {browsingAllQcms.length} QCM actifs · Choisissez un
+                cours ou un quiz ci-dessous
+              </p>
+            </div>
+          </section>
+
+          {moduleWideQcms.length > 0 && browsingLessons.length > 0 && (
+            <section className="bg-white dark:bg-[#121722] border border-stone-200/90 dark:border-white/[0.08] rounded-2xl p-4 sm:p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 font-display flex items-center gap-1.5">
+                    <Layers className="w-4 h-4 text-rose-700 dark:text-rose-400" />
+                    <span>Examens de tout le module</span>
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                    Questions mélangées sur {browsingLessons.length} cours
+                  </p>
+                </div>
+              </div>
+
+              <div className="divide-y divide-stone-100 dark:divide-white/[0.06]">
+                {moduleWideQcms.map((qcm) => {
+                  const status = getQcmLocalStatus(qcm);
+                  const isConfirming = confirmDeleteQcmId === qcm.id;
+                  const hostLessonId =
+                    browsingLessons.find((l) => l.id === qcm.lessonId)?.id || browsingLessons[0].id;
+                  return (
+                    <div
+                      key={qcm.id}
+                      className="py-2.5 first:pt-1 last:pb-0 flex items-center justify-between gap-3"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openSpecificQcmFromBrowser(selectedBrowsingModule.id, hostLessonId, qcm.id)
+                        }
+                        className="group flex-1 min-w-0 text-left space-y-0.5 py-1 cursor-pointer"
+                      >
+                        <div className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100 group-hover:text-rose-700 dark:group-hover:text-rose-400 transition-colors truncate">
+                          {qcm.title}
+                        </div>
+                        <div className="text-[11.5px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                          {qcm.count} Q · {DIFFICULTY_LABELS[qcm.difficulty]} ·{' '}
+                          {FORMAT_LABELS[qcm.format]} · {formatQcmRemainingTime(qcm, nowTick)}
+                        </div>
+                      </button>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openSpecificQcmFromBrowser(selectedBrowsingModule.id, hostLessonId, qcm.id)
+                          }
+                          className={`min-h-[34px] inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                            status.tone === 'done'
+                              ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-950/60'
+                              : status.tone === 'progress'
+                              ? 'text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-950/60'
+                              : 'text-white bg-slate-900 hover:bg-slate-800 dark:bg-white dark:text-slate-900 dark:hover:bg-stone-100'
+                          }`}
+                        >
+                          <span className="tabular-nums">{status.label}</span>
+                          {status.tone === 'ready' && <ArrowRight className="w-3 h-3" />}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={deletingQcmId === qcm.id}
+                          onClick={() => void handleDeleteQcm(qcm)}
+                          aria-label={
+                            isConfirming ? 'Confirmer la suppression' : 'Supprimer ce QCM'
+                          }
+                          className={`min-h-[34px] inline-flex items-center justify-center gap-1 text-xs font-semibold rounded-lg transition-all cursor-pointer disabled:opacity-50 ${
+                            isConfirming
+                              ? 'px-2.5 bg-red-600 text-white'
+                              : 'w-8 text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30'
+                          }`}
+                        >
+                          {deletingQcmId === qcm.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : isConfirming ? (
+                            <Check className="w-3.5 h-3.5" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {browsingLessons.length === 0 ? (
+            <div className="bg-white dark:bg-[#121722] border border-stone-200/90 dark:border-white/[0.08] rounded-2xl p-8 text-center space-y-2">
+              <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                Aucun cours dans ce module pour le moment
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Importez d&apos;abord un cours PDF ou PPTX depuis le bouton « Importer Cours » en
+                haut pour générer des QCM.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {browsingLessons.map((lesson, idx) => {
+                const ownQcms = freshAllQcms.filter(
+                  (q) => q.lessonId === lesson.id && !q.lessonTitle.startsWith('Module : ')
+                );
+                return (
+                  <section
+                    key={lesson.id}
+                    className="bg-white dark:bg-[#121722] border border-stone-200/90 dark:border-white/[0.08] rounded-2xl px-4 py-3.5 sm:px-5 sm:py-4 space-y-3 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <span className="hidden sm:inline-flex items-center justify-center text-[11px] font-semibold text-slate-400 dark:text-slate-500 tabular-nums w-6 shrink-0">
+                          {String(idx + 1).padStart(2, '0')}
+                        </span>
+                        <div className="min-w-0 space-y-0.5">
+                          <h2 className="text-sm sm:text-[15px] font-bold text-slate-900 dark:text-slate-100 font-display truncate">
+                            {lesson.title}
+                          </h2>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                            {ownQcms.length > 0
+                              ? `${ownQcms.length} QCM disponible${ownQcms.length > 1 ? 's' : ''}`
+                              : 'Aucun QCM pour ce cours'}
+                            {` · ${lesson.cahierData.sections.length} sections`}
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openCreateQcmFromBrowser(selectedBrowsingModule.id, lesson.id, 'lesson')
+                        }
+                        className="min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-rose-700 hover:bg-rose-800 active:scale-[0.97] rounded-xl transition-all whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Nouveau QCM</span>
+                      </button>
+                    </div>
+
+                    {ownQcms.length > 0 && (
+                      <div className="pt-2.5 border-t border-stone-100 dark:border-white/[0.06] divide-y divide-stone-100 dark:divide-white/[0.06]">
+                        {ownQcms.map((qcm) => {
+                          const status = getQcmLocalStatus(qcm);
+                          const isConfirming = confirmDeleteQcmId === qcm.id;
+                          return (
+                            <div
+                              key={qcm.id}
+                              className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-3"
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openSpecificQcmFromBrowser(
+                                    selectedBrowsingModule.id,
+                                    lesson.id,
+                                    qcm.id
+                                  )
+                                }
+                                className="group flex-1 min-w-0 text-left space-y-0.5 py-1 cursor-pointer"
+                              >
+                                <div className="text-xs sm:text-[13.5px] font-semibold text-slate-900 dark:text-slate-100 group-hover:text-rose-700 dark:group-hover:text-rose-400 transition-colors truncate">
+                                  {qcm.title}
+                                </div>
+                                <div className="text-[11.5px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                                  {qcm.count} Q · {DIFFICULTY_LABELS[qcm.difficulty]} ·{' '}
+                                  {FORMAT_LABELS[qcm.format]} ·{' '}
+                                  {formatQcmRemainingTime(qcm, nowTick)}
+                                </div>
+                              </button>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openSpecificQcmFromBrowser(
+                                      selectedBrowsingModule.id,
+                                      lesson.id,
+                                      qcm.id
+                                    )
+                                  }
+                                  className={`min-h-[34px] inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                                    status.tone === 'done'
+                                      ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-950/60'
+                                      : status.tone === 'progress'
+                                      ? 'text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-950/60'
+                                      : 'text-slate-900 dark:text-slate-100 bg-stone-100 dark:bg-white/[0.08] hover:bg-stone-200 dark:hover:bg-white/[0.14]'
+                                  }`}
+                                >
+                                  <span className="tabular-nums">{status.label}</span>
+                                  {status.tone === 'ready' && <ArrowRight className="w-3 h-3" />}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={deletingQcmId === qcm.id}
+                                  onClick={() => void handleDeleteQcm(qcm)}
+                                  aria-label={
+                                    isConfirming ? 'Confirmer la suppression' : 'Supprimer ce QCM'
+                                  }
+                                  className={`min-h-[34px] inline-flex items-center justify-center gap-1 text-xs font-semibold rounded-lg transition-all cursor-pointer disabled:opacity-50 ${
+                                    isConfirming
+                                      ? 'px-2.5 bg-red-600 text-white'
+                                      : 'w-8 text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30'
+                                  }`}
+                                >
+                                  {deletingQcmId === qcm.id ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : isConfirming ? (
+                                    <Check className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // VIEW 1: Top-level QCM Modules Gallery
+    const normSearch = normalizeQcmSearch(qcmSearch);
+    const isSearchActive = normSearch.length >= 2;
+
+    const matchedSearchQcms = isSearchActive
+      ? freshAllQcms
+          .filter(
+            (q) =>
+              normalizeQcmSearch(q.title).includes(normSearch) ||
+              normalizeQcmSearch(q.lessonTitle).includes(normSearch)
+          )
+          .slice(0, 12)
+      : [];
+
+    const matchedSearchLessons = isSearchActive
+      ? orderedLessons
+          .filter((l) => {
+            const mod = modules.find((m) => lessonBelongsToModule(l, m));
+            return (
+              normalizeQcmSearch(l.title).includes(normSearch) ||
+              normalizeQcmSearch(mod?.name || l.subject || '').includes(normSearch)
+            );
+          })
+          .slice(0, 15)
+      : [];
+
+    const orphanCover = getModuleCover('Autres cours', 'rose', '__other__');
+
     return (
-      <div className="bg-white dark:bg-[#121722] border border-stone-200/90 dark:border-white/[0.08] rounded-2xl p-10 text-center text-sm text-slate-600 dark:text-slate-400 animate-settle">
-        Sélectionnez un module et importez d&apos;abord un cours PDF ou PPTX pour générer des QCM partagés.
+      <div className="space-y-6 animate-settle">
+        <header className="space-y-1.5 pt-1">
+          <h1 className="text-2xl sm:text-3xl font-bold text-slate-900 dark:text-slate-100 font-display tracking-tight [text-wrap:balance]">
+            QCM par Module
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 tabular-nums">
+            {modules.length} modules · {freshAllQcms.length} QCM actifs · Choisissez un module pour
+            trouver facilement le cours et le QCM souhaités
+          </p>
+        </header>
+
+        {orderedLessons.length > 0 && (
+          <div className="relative">
+            <Search
+              className="w-4 h-4 text-slate-400 dark:text-slate-500 pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2"
+              strokeWidth={1.85}
+            />
+            <input
+              type="search"
+              value={qcmSearch}
+              onChange={(e) => setQcmSearch(e.target.value)}
+              placeholder="Rechercher rapidement un module, un cours ou un QCM..."
+              aria-label="Rechercher un cours ou un QCM"
+              className="w-full min-h-[44px] pl-10 pr-10 py-2.5 text-sm bg-white dark:bg-[#121722] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-stone-200/90 dark:border-white/[0.1] rounded-2xl focus:outline-none focus:ring-2 focus:ring-rose-600/40"
+            />
+            {qcmSearch && (
+              <button
+                type="button"
+                onClick={() => setQcmSearch('')}
+                aria-label="Effacer la recherche"
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {!isSearchActive && inProgressQcm && onResumeInProgressQcm && (
+          <section className="bg-amber-50/75 dark:bg-amber-950/20 border border-amber-200/80 dark:border-amber-500/20 rounded-2xl p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 tabular-nums">
+                QCM en cours · {inProgressQcm.answeredCount}/{inProgressQcm.totalQuestions}{' '}
+                répondues
+              </div>
+              <div className="text-sm font-bold text-slate-900 dark:text-slate-100 font-display truncate">
+                {inProgressQcm.title}
+              </div>
+              <div className="text-xs text-slate-600 dark:text-slate-400 truncate">
+                {inProgressQcm.lessonTitle}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onResumeInProgressQcm(inProgressQcm)}
+              className="group min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 active:scale-[0.97] rounded-xl transition-all whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span>Reprendre</span>
+              <ArrowRight className="w-3.5 h-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
+            </button>
+          </section>
+        )}
+
+        {isSearchActive ? (
+          <div className="space-y-4">
+            {matchedSearchQcms.length === 0 && matchedSearchLessons.length === 0 ? (
+              <div className="bg-white dark:bg-[#121722] border border-stone-200/90 dark:border-white/[0.08] rounded-2xl p-8 text-center text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                Aucun cours ni QCM ne correspond à « {qcmSearch.trim()} ».
+              </div>
+            ) : (
+              <>
+                {matchedSearchQcms.length > 0 && (
+                  <section className="bg-white dark:bg-[#121722] border border-stone-200/90 dark:border-white/[0.08] rounded-2xl p-4 sm:p-5 space-y-2.5">
+                    <h2 className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
+                      QCM trouvés ({matchedSearchQcms.length})
+                    </h2>
+                    <div className="divide-y divide-stone-100 dark:divide-white/[0.06]">
+                      {matchedSearchQcms.map((qcm) => {
+                        const hostLesson = orderedLessons.find((l) => l.id === qcm.lessonId);
+                        const hostMod = hostLesson
+                          ? modules.find((m) => lessonBelongsToModule(hostLesson, m))
+                          : undefined;
+                        const targetModId = hostMod?.id || (hostLesson ? '__other__' : '');
+                        const targetLessonId = hostLesson?.id || qcm.lessonId;
+                        const status = getQcmLocalStatus(qcm);
+                        return (
+                          <button
+                            key={qcm.id}
+                            type="button"
+                            onClick={() =>
+                              openSpecificQcmFromBrowser(targetModId, targetLessonId, qcm.id)
+                            }
+                            className="w-full py-2.5 first:pt-1 last:pb-0 flex items-center justify-between gap-3 text-left group cursor-pointer"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100 group-hover:text-rose-700 dark:group-hover:text-rose-400 truncate">
+                                {qcm.title}
+                              </div>
+                              <div className="text-[11.5px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                                {qcm.lessonTitle} · {qcm.count} Q · {DIFFICULTY_LABELS[qcm.difficulty]}
+                              </div>
+                            </div>
+                            <span className="text-xs font-semibold text-rose-700 dark:text-rose-400 shrink-0">
+                              {status.label}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+
+                {matchedSearchLessons.length > 0 && (
+                  <section className="bg-white dark:bg-[#121722] border border-stone-200/90 dark:border-white/[0.08] rounded-2xl p-4 sm:p-5 space-y-2.5">
+                    <h2 className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
+                      Cours correspondants ({matchedSearchLessons.length})
+                    </h2>
+                    <div className="divide-y divide-stone-100 dark:divide-white/[0.06]">
+                      {matchedSearchLessons.map((lesson) => {
+                        const mod = modules.find((m) => lessonBelongsToModule(lesson, m));
+                        const targetModId = mod?.id || '__other__';
+                        const modTitle = splitModuleTitle(mod?.name || lesson.subject || 'Cours').title;
+                        const ownQcms = freshAllQcms.filter(
+                          (q) => q.lessonId === lesson.id && !q.lessonTitle.startsWith('Module : ')
+                        );
+                        return (
+                          <div
+                            key={lesson.id}
+                            className="py-2.5 first:pt-1 last:pb-0 flex items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                {modTitle}
+                              </div>
+                              <div className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                {lesson.title}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {ownQcms.length > 0 ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openSpecificQcmFromBrowser(targetModId, lesson.id, ownQcms[0].id)
+                                  }
+                                  className="min-h-[34px] px-3 py-1 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-white dark:text-slate-900 rounded-lg cursor-pointer"
+                                >
+                                  Ouvrir ({ownQcms.length})
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openCreateQcmFromBrowser(targetModId, lesson.id, 'lesson')
+                                  }
+                                  className="min-h-[34px] inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold text-white bg-rose-700 hover:bg-rose-800 rounded-lg cursor-pointer"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                  <span>Créer QCM</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+              </>
+            )}
+          </div>
+        ) : (
+          <section aria-label="Modules QCM">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
+              {modules.map((mod, idx) => {
+                const modLessons = orderedLessons.filter((l) => lessonBelongsToModule(l, mod));
+                const modQcms = freshAllQcms.filter((q) => qcmBelongsToModule(q, mod, modLessons));
+                const hasDraft = modQcms.some(
+                  (q) => countNonEmptyAnswers(getLocalQcmDraft(roomId, user.uid, q.id)?.answers) > 0
+                );
+                const cover = getModuleCover(mod.name, mod.color, mod.id);
+                const { kicker, title } = splitModuleTitle(mod.name);
+                const numLabel = String(idx + 1).padStart(2, '0');
+
+                return (
+                  <article
+                    key={mod.id}
+                    className={`group relative h-44 sm:h-48 rounded-2xl overflow-hidden ${cover.gradient} shadow-[0_6px_20px_-10px_rgba(15,23,42,0.28)] dark:shadow-[0_12px_32px_-12px_rgba(0,0,0,0.75)] hover:shadow-[0_18px_36px_-14px_rgba(15,23,42,0.38)] dark:hover:shadow-[0_22px_44px_-14px_rgba(0,0,0,0.9)] hover:-translate-y-0.5 active:scale-[0.99] transition-all duration-300`}
+                  >
+                    <ModuleCoverBackdrop cover={cover} alt={title} interactive />
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 rounded-2xl ring-1 ring-inset ring-white/10 group-hover:ring-white/25 transition-all duration-300"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQcmSearch('');
+                        onSelectModule?.(mod.id);
+                      }}
+                      className="relative z-10 w-full h-full px-5 py-4 flex flex-col justify-between text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-rose-400 rounded-2xl cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium tracking-wider uppercase text-white/65 tabular-nums">
+                          {kicker ? `${numLabel} · ${kicker}` : numLabel}
+                        </span>
+                      </div>
+
+                      <div className="space-y-2">
+                        <h2 className="max-w-[85%] text-base sm:text-[17px] font-bold text-white font-display leading-snug line-clamp-2 [text-wrap:balance]">
+                          {title}
+                        </h2>
+
+                        <div className="flex items-center justify-between gap-2 text-xs text-white/75 tabular-nums">
+                          <span className="truncate">
+                            {modLessons.length === 0
+                              ? 'Aucun cours'
+                              : `${modLessons.length} cours · ${modQcms.length} QCM${
+                                  hasDraft ? ' · En cours' : ''
+                                }`}
+                          </span>
+                          <ChevronRight
+                            className="w-4 h-4 text-white/70 group-hover:text-white group-hover:translate-x-1 transition-all duration-200 shrink-0"
+                            strokeWidth={1.9}
+                          />
+                        </div>
+                      </div>
+                    </button>
+                  </article>
+                );
+              })}
+
+              {orphanLessons.length > 0 && (
+                <article
+                  className={`group relative h-44 sm:h-48 rounded-2xl overflow-hidden ${orphanCover.gradient} shadow-[0_6px_20px_-10px_rgba(15,23,42,0.28)] dark:shadow-[0_12px_32px_-12px_rgba(0,0,0,0.75)] hover:shadow-[0_18px_36px_-14px_rgba(15,23,42,0.38)] dark:hover:shadow-[0_22px_44px_-14px_rgba(0,0,0,0.9)] hover:-translate-y-0.5 active:scale-[0.99] transition-all duration-300`}
+                >
+                  <ModuleCoverBackdrop cover={orphanCover} alt="Autres cours" interactive />
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 rounded-2xl ring-1 ring-inset ring-white/10 group-hover:ring-white/25 transition-all duration-300"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQcmSearch('');
+                      onSelectModule?.('__other__');
+                    }}
+                    className="relative z-10 w-full h-full px-5 py-4 flex flex-col justify-between text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-rose-400 rounded-2xl cursor-pointer"
+                  >
+                    <span className="text-[11px] font-medium tracking-wider uppercase text-white/65">
+                      Divers
+                    </span>
+                    <div className="space-y-2">
+                      <h2 className="max-w-[85%] text-base sm:text-[17px] font-bold text-white font-display leading-snug">
+                        Autres cours
+                      </h2>
+                      <div className="flex items-center justify-between gap-2 text-xs text-white/75 tabular-nums">
+                        <span className="truncate">{orphanLessons.length} cours</span>
+                        <ChevronRight
+                          className="w-4 h-4 text-white/70 group-hover:text-white group-hover:translate-x-1 transition-all duration-200 shrink-0"
+                          strokeWidth={1.9}
+                        />
+                      </div>
+                    </div>
+                  </button>
+                </article>
+              )}
+            </div>
+          </section>
+        )}
       </div>
     );
   }
@@ -1350,9 +2097,43 @@ export const QcmWorkspace: React.FC<QcmWorkspaceProps> = ({
     : [];
 
   const isGeneratorOpen = showGenerator || lessonQcms.length === 0 || generating || Boolean(genError);
+  const currentModuleShortTitle = splitModuleTitle(activeModuleName || activeLesson.subject || 'Module').title;
+  const currentModuleIdForBack =
+    selectedModuleId ||
+    modules.find((m) => lessonBelongsToModule(activeLesson, m))?.id ||
+    '__other__';
 
   return (
     <div className="space-y-5 animate-settle">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={() =>
+              onSelectModule ? onSelectModule(currentModuleIdForBack) : onSelectLesson('')
+            }
+            className="group min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-[#121722] border border-stone-200/90 dark:border-white/[0.1] hover:bg-stone-50 dark:hover:bg-white/[0.08] active:scale-[0.97] rounded-xl transition-all cursor-pointer"
+          >
+            <ArrowLeft
+              className="w-3.5 h-3.5 transition-transform duration-200 group-hover:-translate-x-0.5"
+              strokeWidth={1.9}
+            />
+            <span className="max-w-[180px] sm:max-w-[260px] truncate">
+              {currentModuleShortTitle}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectModule?.('')}
+            className="min-h-[38px] inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer"
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>Modules</span>
+          </button>
+        </div>
+      </div>
+
       <form
         onSubmit={handleGenerateQcm}
         className="bg-white dark:bg-[#121722] border border-stone-200/90 dark:border-white/[0.08] rounded-2xl p-4 sm:p-5 space-y-5"
@@ -1363,27 +2144,27 @@ export const QcmWorkspace: React.FC<QcmWorkspaceProps> = ({
           }`}
         >
           <div className="space-y-0.5 min-w-0">
-            <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100 font-display tracking-tight">
-              Studio QCM
+            <h1 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-slate-100 font-display tracking-tight truncate">
+              {activeLesson.title}
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
               {lessonQcms.length > 0 && !isGeneratorOpen
-                ? `${lessonQcms.length} quiz actifs · chacun répond sans spoiler · suppression auto après 24h`
+                ? `${lessonQcms.length} QCM disponibles · chacun répond sans spoiler · suppression auto après 24h`
                 : '4 choix précis (A, B, C, D) par question. Suppression automatique après 24h.'}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0 max-w-full">
-            {lessons.length > 0 && (
+            {activeModuleLessons.length > 1 && (
               <select
                 value={activeLesson.id}
                 onChange={(e) => onSelectLesson(e.target.value)}
-                aria-label="Choisir le cours"
-                className="min-h-[38px] max-w-[240px] sm:max-w-xs px-3 py-1.5 text-xs font-medium bg-stone-50 dark:bg-[#0b0e14] text-slate-900 dark:text-slate-100 border border-stone-200 dark:border-white/[0.1] rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-600"
+                aria-label="Changer de cours dans ce module"
+                className="min-h-[38px] max-w-[220px] sm:max-w-xs px-3 py-1.5 text-xs font-medium bg-stone-50 dark:bg-[#0b0e14] text-slate-900 dark:text-slate-100 border border-stone-200 dark:border-white/[0.1] rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-600"
               >
-                {orderedLessons.map((l) => (
+                {activeModuleLessons.map((l, i) => (
                   <option key={l.id} value={l.id}>
-                    {l.subject} — {l.title}
+                    {String(i + 1).padStart(2, '0')}. {l.title}
                   </option>
                 ))}
               </select>
@@ -1671,15 +2452,15 @@ export const QcmWorkspace: React.FC<QcmWorkspaceProps> = ({
                 key={qcm.id}
                 type="button"
                 onClick={() => handleSelectQcm(qcm.id)}
-                className={`min-h-[38px] px-3.5 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-2 ${
+                className={`min-h-[38px] px-3.5 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-2 cursor-pointer ${
                   isSelected
                     ? 'bg-rose-700 text-white border-rose-700'
                     : 'bg-white dark:bg-[#121722] text-slate-700 dark:text-slate-300 border-stone-200 dark:border-white/[0.1] hover:bg-stone-50 dark:hover:bg-slate-800'
                 }`}
               >
-                <span>
+                <span className="max-w-[240px] truncate">
                   {isModuleQuiz ? 'Module · ' : ''}
-                  {qcm.count} Q · {DIFFICULTY_LABELS[qcm.difficulty]} · {FORMAT_LABELS[qcm.format]}
+                  {qcm.title} · {qcm.count} Q ({DIFFICULTY_LABELS[qcm.difficulty]})
                 </span>
                 {inProgressLabel && (
                   <span

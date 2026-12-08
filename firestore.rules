@@ -1,0 +1,367 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isSuperAdmin() {
+      return isVerified()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'adilouakrim26@gmail.com';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isRoomMember(roomId) {
+      return isVerified()
+        && exists(/databases/$(database)/documents/rooms/$(roomId))
+        && (request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.memberUids);
+    }
+
+    function canAccessRoom(roomId) {
+      return isRoomMember(roomId) || isSuperAdmin();
+    }
+
+    function newRoomsAllowed() {
+      return isSuperAdmin()
+        || !exists(/databases/$(database)/documents/appSettings/global)
+        || get(/databases/$(database)/documents/appSettings/global).data.allowNewRooms == true;
+    }
+
+    function uploadsAllowed() {
+      return isSuperAdmin()
+        || !exists(/databases/$(database)/documents/appSettings/global)
+        || get(/databases/$(database)/documents/appSettings/global).data.allowUploads == true;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidAppSettings(data) {
+      return data.keys().hasAll(['announcement', 'maintenanceMode', 'maintenanceMessage', 'allowNewRooms', 'allowUploads', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['announcement', 'maintenanceMode', 'maintenanceMessage', 'allowNewRooms', 'allowUploads', 'updatedBy', 'updatedAt'])
+        && data.announcement is string && data.announcement.size() <= 500
+        && data.maintenanceMode is bool
+        && data.maintenanceMessage is string && data.maintenanceMessage.size() <= 300
+        && data.allowNewRooms is bool
+        && data.allowUploads is bool
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 && data.updatedBy == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'activeRoomId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'activeRoomId', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.activeRoomId is string && data.activeRoomId.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudyRoom(data) {
+      return data.keys().hasAll(['code', 'name', 'ownerId', 'memberUids', 'customRules', 'activeLessonId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'name', 'ownerId', 'memberUids', 'customRules', 'activeLessonId', 'createdAt', 'updatedAt'])
+        && data.code is string && data.code.size() >= 3 && data.code.size() <= 32 && data.code.matches('^[A-Z0-9_\\-]+$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 5
+        && data.memberUids[0] is string && data.memberUids[0].size() <= 128
+        && data.customRules is string && data.customRules.size() <= 15000
+        && data.activeLessonId is string && data.activeLessonId.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoomMember(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'joinedAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'joinedAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role in ['owner', 'partner']
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoomModule(data) {
+      return data.keys().hasAll(['name', 'color', 'order', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'color', 'order', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.color in ['teal', 'amber', 'slate', 'emerald', 'violet', 'blue', 'green', 'rose']
+        && data.order is int && data.order >= 0 && data.order <= 100
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLessonCahier(data, roomId) {
+      return data.keys().hasAll(['roomId', 'createdBy', 'creatorName', 'title', 'subject', 'fileName', 'fileType', 'sourceStats', 'cahierData', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['roomId', 'moduleId', 'createdBy', 'creatorName', 'title', 'subject', 'fileName', 'fileType', 'sourceStats', 'cahierData', 'createdAt', 'updatedAt'])
+        && data.roomId == roomId
+        && (!('moduleId' in data) || (data.moduleId is string && data.moduleId.size() <= 128))
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.creatorName is string && data.creatorName.size() >= 1 && data.creatorName.size() <= 120
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 120
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 255
+        && data.fileType in ['pdf', 'pptx']
+        && data.sourceStats is map
+        && data.cahierData is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQcmQuiz(data, roomId) {
+      return data.keys().hasAll(['roomId', 'lessonId', 'lessonTitle', 'createdBy', 'creatorName', 'title', 'count', 'format', 'difficulty', 'questions', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['roomId', 'lessonId', 'lessonTitle', 'createdBy', 'creatorName', 'title', 'count', 'format', 'difficulty', 'questions', 'createdAt', 'updatedAt'])
+        && data.roomId == roomId
+        && data.lessonId is string && isValidId(data.lessonId)
+        && data.lessonTitle is string && data.lessonTitle.size() >= 1 && data.lessonTitle.size() <= 200
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.creatorName is string && data.creatorName.size() >= 1 && data.creatorName.size() <= 120
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.count is int && data.count >= 1 && data.count <= 30
+        && data.format in ['single_choice', 'multiple_choice', 'true_false', 'clinical_case', 'mixed']
+        && data.difficulty in ['facile', 'moyen', 'difficile']
+        && data.questions is list && data.questions.size() >= 1 && data.questions.size() <= 30
+        && data.questions[0] is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQcmAttempt(data, roomId, qcmId, attemptUserId) {
+      return data.keys().hasAll(['roomId', 'qcmId', 'userId', 'displayName', 'answers', 'currentIndex', 'score', 'totalQuestions', 'submitted', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['roomId', 'qcmId', 'userId', 'displayName', 'answers', 'currentIndex', 'score', 'totalQuestions', 'submitted', 'createdAt', 'updatedAt'])
+        && data.roomId == roomId
+        && data.qcmId == qcmId
+        && data.userId == attemptUserId && data.userId == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.answers is map
+        && data.currentIndex is int && data.currentIndex >= 0 && data.currentIndex <= 30
+        && data.score is int && data.score >= 0 && data.score <= 30
+        && data.totalQuestions is int && data.totalQuestions >= 1 && data.totalQuestions <= 30
+        && data.submitted is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /appSettings/{settingId} {
+      allow get: if isVerified() && settingId == 'global';
+      allow list: if false;
+      allow create: if isSuperAdmin()
+        && settingId == 'global'
+        && isValidAppSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isSuperAdmin()
+        && settingId == 'global'
+        && isValidAppSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (request.auth.uid == userId || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'activeRoomId', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /rooms/{roomId} {
+      allow get: if isVerified() && isValidId(roomId);
+      allow list: if isVerified() && ((request.auth.uid in resource.data.memberUids) || isSuperAdmin());
+
+      allow create: if isVerified()
+        && newRoomsAllowed()
+        && isValidId(roomId)
+        && isValidStudyRoom(incoming())
+        && incoming().ownerId == request.auth.uid
+        && (request.auth.uid in incoming().memberUids)
+        && incoming().memberUids.size() == 1
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(roomId)
+        && isValidStudyRoom(incoming())
+        && incoming().code == existing().code
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Join room (add self to memberUids)
+          (
+            !(request.auth.uid in existing().memberUids)
+            && (request.auth.uid in incoming().memberUids)
+            && incoming().memberUids.size() == existing().memberUids.size() + 1
+            && incoming().memberUids.hasAll(existing().memberUids)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+          )
+          ||
+          // Action 2: Room member updates shared settings (rules, active lesson, room name)
+          (
+            (request.auth.uid in existing().memberUids)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'customRules', 'activeLessonId', 'updatedAt'])
+          )
+          ||
+          // Action 3: Super Admin manages room settings or removes non-owner members
+          (
+            isSuperAdmin()
+            && (existing().ownerId in incoming().memberUids)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'customRules', 'activeLessonId', 'memberUids', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerified()
+        && isValidId(roomId)
+        && (existing().ownerId == request.auth.uid || isSuperAdmin());
+
+      match /members/{memberId} {
+        allow get: if isValidId(roomId) && isValidId(memberId) && canAccessRoom(roomId);
+        allow list: if isValidId(roomId) && canAccessRoom(roomId);
+        allow create: if isValidId(roomId)
+          && isValidId(memberId)
+          && memberId == request.auth.uid
+          && isValidRoomMember(incoming())
+          && isRoomMember(roomId)
+          && incoming().joinedAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(roomId)
+          && isValidId(memberId)
+          && memberId == request.auth.uid
+          && isValidRoomMember(incoming())
+          && isRoomMember(roomId)
+          && incoming().uid == existing().uid
+          && incoming().role == existing().role
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+        allow delete: if isValidId(roomId)
+          && isValidId(memberId)
+          && ((isRoomMember(roomId) && memberId == request.auth.uid) || isSuperAdmin());
+      }
+
+      match /modules/{moduleId} {
+        allow get: if isValidId(roomId) && isValidId(moduleId) && canAccessRoom(roomId);
+        allow list: if isValidId(roomId) && canAccessRoom(roomId);
+        allow create: if isValidId(roomId)
+          && isValidId(moduleId)
+          && isValidRoomModule(incoming())
+          && incoming().createdBy == request.auth.uid
+          && canAccessRoom(roomId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(roomId)
+          && isValidId(moduleId)
+          && isValidRoomModule(incoming())
+          && canAccessRoom(roomId)
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'color', 'order', 'updatedAt']);
+        allow delete: if isValidId(roomId) && isValidId(moduleId) && canAccessRoom(roomId);
+      }
+
+      match /lessons/{lessonId} {
+        allow get: if isValidId(roomId) && isValidId(lessonId) && canAccessRoom(roomId);
+        allow list: if isValidId(roomId) && canAccessRoom(roomId);
+        allow create: if isValidId(roomId)
+          && isValidId(lessonId)
+          && uploadsAllowed()
+          && isValidLessonCahier(incoming(), roomId)
+          && incoming().createdBy == request.auth.uid
+          && canAccessRoom(roomId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(roomId)
+          && isValidId(lessonId)
+          && isValidLessonCahier(incoming(), roomId)
+          && canAccessRoom(roomId)
+          && incoming().roomId == existing().roomId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'subject', 'moduleId', 'cahierData', 'sourceStats', 'updatedAt']);
+        allow delete: if isValidId(roomId) && isValidId(lessonId) && canAccessRoom(roomId);
+      }
+
+      match /qcms/{qcmId} {
+        allow get: if isValidId(roomId) && isValidId(qcmId) && canAccessRoom(roomId);
+        allow list: if isValidId(roomId) && canAccessRoom(roomId);
+        allow create: if isValidId(roomId)
+          && isValidId(qcmId)
+          && isValidQcmQuiz(incoming(), roomId)
+          && incoming().createdBy == request.auth.uid
+          && canAccessRoom(roomId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId)/lessons/$(incoming().lessonId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(roomId) && isValidId(qcmId) && canAccessRoom(roomId);
+
+        match /attempts/{attemptUserId} {
+          allow get: if isValidId(roomId) && isValidId(qcmId) && isValidId(attemptUserId) && canAccessRoom(roomId);
+          allow list: if isValidId(roomId) && isValidId(qcmId) && canAccessRoom(roomId);
+          allow create: if isValidId(roomId)
+            && isValidId(qcmId)
+            && isValidId(attemptUserId)
+            && isValidQcmAttempt(incoming(), roomId, qcmId, attemptUserId)
+            && isRoomMember(roomId)
+            && exists(/databases/$(database)/documents/rooms/$(roomId)/qcms/$(qcmId))
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time;
+          allow update: if isValidId(roomId)
+            && isValidId(qcmId)
+            && isValidId(attemptUserId)
+            && isValidQcmAttempt(incoming(), roomId, qcmId, attemptUserId)
+            && isRoomMember(roomId)
+            && existing().submitted == false
+            && incoming().roomId == existing().roomId
+            && incoming().qcmId == existing().qcmId
+            && incoming().userId == existing().userId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'answers', 'currentIndex', 'score', 'submitted', 'updatedAt']);
+          allow delete: if isValidId(roomId)
+            && isValidId(qcmId)
+            && isValidId(attemptUserId)
+            && ((isRoomMember(roomId) && attemptUserId == request.auth.uid) || isSuperAdmin());
+        }
+      }
+    }
+  }
+}
